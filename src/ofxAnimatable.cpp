@@ -328,7 +328,7 @@ float customBounce(float t,
 				   float numBm, float acc,
 				   float* bDurations, float* bVels ){
 
-	if(bDurations == NULL || bVels == NULL) return 0.0f;
+	if(t >= 1.0f || bDurations == nullptr || bVels == nullptr) return 0.0f;
 
 	t = ofClamp(t, 0.0f, 1.0f);
 	int index = 0;
@@ -339,6 +339,8 @@ float customBounce(float t,
 		totalDuration += bDurations[index];
 		index++;
 	}
+	// The normalized durations can add up to slightly less than 1.
+	if(index >= numBm) return 0.0f;
 
 	// get duration within bounce (if not the first one)
 	t = t - totalDuration;
@@ -668,8 +670,8 @@ void ofxAnimatable::drawCurve(int x, int y, int size, bool bg, ofColor c, bool b
 
 	m.setMode(OF_PRIMITIVE_LINE_STRIP);
 	float step = 1.0f/steps;
-	float p1, p2, p3, p4;
-	float *pa1, *pa2;
+	float p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, p4 = 0.0f;
+	float *pa1 = nullptr, *pa2 = nullptr;
 	fillInParams(p1,p2,p3,p4, &pa1, &pa2);
 	for (float i = 0.0f; i < 1.0f; i+= step){
 		float val = calcCurveAt(i, *curveStylePtr_, p1, p2, p3, p4, pa1, pa2);
@@ -815,8 +817,8 @@ inline void ofxAnimatable::fillInParams(float &p1, float &p2, float &p3, float &
 
 float ofxAnimatable::calcCurveAt( float percent ){
 
-	float p1, p2, p3, p4;
-	float *pa1, *pa2;
+	float p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, p4 = 0.0f;
+	float *pa1 = nullptr, *pa2 = nullptr;
 	fillInParams(p1,p2,p3,p4, &pa1, &pa2);
 	float r = calcCurveAt(percent, *curveStylePtr_, p1, p2, p3, p4, pa1, pa2);
 	
