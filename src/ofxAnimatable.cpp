@@ -8,45 +8,111 @@
  */
 
 #include "ofxAnimatable.h"
+#include <array>
+#include <atomic>
 //from http://www.flong.com/texts/code/shapers_exp/
 
 using namespace std;
 
-bool ofxAnimatable::warnedAboutCopy = false;
+namespace {
+
+constexpr std::size_t curveSampleCount = 1024;
+constexpr std::size_t lastCurveSample = curveSampleCount - 1;
+std::atomic<bool> curveTablesReady{false};
+
+constexpr float curveTableStart(AnimCurve curve){
+	// Delayed curves sample only the active range to preserve their flat start.
+	return curve == LATE_EASE_IN_EASE_OUT ? 0.5f :
+		   curve == VERY_LATE_EASE_IN_EASE_OUT ? 0.75f : 0.0f;
+}
+
+template<AnimCurve Curve>
+std::array<float, curveSampleCount>& curveTable(){
+	static std::array<float, curveSampleCount> samples;
+	return samples;
+}
+
+template<AnimCurve Curve, typename Evaluate>
+float sampleCurve(float percent, Evaluate exact){
+	constexpr float start = curveTableStart(Curve);
+	if(percent >= start && percent <= 1.0f && curveTablesReady.load(std::memory_order_acquire)){
+		const float position = (percent - start) * (lastCurveSample / (1.0f - start));
+		const auto index = static_cast<std::size_t>(position);
+		const auto& samples = curveTable<Curve>();
+		if(index == lastCurveSample) return samples.back();
+
+		const float left = samples[index];
+		return left + (samples[index + 1] - left) * (position - index);
+	}
+	return exact(percent);
+}
+
+template<AnimCurve Curve>
+void buildCurveTable(){
+	constexpr float start = curveTableStart(Curve);
+	auto& samples = curveTable<Curve>();
+	for(std::size_t i = 0; i < samples.size(); ++i){
+		const float percent = start + (1.0f - start) * (i / static_cast<float>(lastCurveSample));
+		samples[i] = ofxAnimatable::calcCurveAt(percent, Curve);
+	}
+}
+
+void initializeCurveTables(){
+	// Static curve calls use the formulas until all tables are ready.
+	static const bool initialized = []{
+		buildCurveTable<EASE_IN_EASE_OUT>();
+		buildCurveTable<EASE_IN>();
+		buildCurveTable<EASE_OUT>();
+		buildCurveTable<TANH>();
+		buildCurveTable<SINH>();
+		buildCurveTable<LATE_EASE_IN_EASE_OUT>();
+		buildCurveTable<VERY_LATE_EASE_IN_EASE_OUT>();
+		buildCurveTable<BOUNCY>();
+		buildCurveTable<SWIFT_GOOGLE>();
+		curveTablesReady.store(true, std::memory_order_release);
+		return true;
+	}();
+	(void)initialized;
+}
+
+}
 
 inline float cubicBezier(float x, float a, float b, float c, float d, float tx = 1.0f, float ty = 1.0f){
 
-	float y0a = 0.00f; // initial y
-	float x0a = 0.00f; // initial x
-	float y1a = b;    // 1st influence y
-	float x1a = a;    // 1st influence x
-	float y2a = d;    // 2nd influence y
-	float x2a = c;    // 2nd influence x
-	float y3a = ty; // final y
-	float x3a = tx; // final x
+	if(x <= 0.0f) return 0.0f;
+	if(x >= tx) return ty;
 
-	float A = x3a - 3.0f * x2a + 3.0f * x1a - x0a;
-	float B = 3.0f * x2a - 6.0f * x1a + 3.0f * x0a;
-	float C = 3.0f * x1a - 3.0f * x0a;
-	float D = x0a;
+	const double xLinear = 3.0 * a;
+	const double xQuadratic = 3.0 * c - 2.0 * xLinear;
+	const double xCubic = tx - xLinear - xQuadratic;
+	const double yLinear = 3.0 * b;
+	const double yQuadratic = 3.0 * d - 2.0 * yLinear;
+	const double yCubic = ty - yLinear - yQuadratic;
 
-	float E = y3a - 3.0f * y2a + 3.0f * y1a - y0a;
-	float F = 3.0f * y2a - 6.0f * y1a + 3.0f * y0a;
-	float G = 3.0f * y1a - 3.0f * y0a;
-	float H = y0a;
+	double lower = 0.0;
+	double upper = 1.0;
+	double t = x;
+	for(int i = 0; i < 40; ++i){
+		const double error = ((xCubic * t + xQuadratic) * t + xLinear) * t - x;
+		if(error == 0.0) break;
 
-	// Solve for t given x (using Newton-Raphelson), then solve for y given t.
-	// Assume for the first guess that t = x.
-	float currentt = x;
-	int nRefinementIterations = 5;
-	for (int i = 0; i < nRefinementIterations; i++){
-		float currentx = xFromT (currentt,A,B,C,D);
-		float currentslope = slopeFromT(currentt,A,B,C);
-		currentt -= (currentx - x)*(currentslope);
-		currentt = ofClamp(currentt, 0.0f, 1.0f);
+		if(error < 0.0) lower = t;
+		else upper = t;
+
+		// Limit Newton steps so the remaining iterations can narrow even a flat bracket.
+		const double slope = (3.0 * xCubic * t + 2.0 * xQuadratic) * t + xLinear;
+		if(i < 12 && slope > 1e-12){
+			if(std::abs(error) <= 1e-8 * slope) break;
+			const double next = t - error / slope;
+			if(next > lower && next < upper){
+				t = next;
+				continue;
+			}
+		}
+		t = (lower + upper) * 0.5;
 	}
 
-	return yFromT(currentt,E,F,G,H);
+	return ((yCubic * t + yQuadratic) * t + yLinear) * t;
 }
 
 
@@ -356,6 +422,7 @@ float customBounce(float t,
 
 ofxAnimatable::ofxAnimatable(){
 	autoUpdating = false;
+	initializeCurveTables();
 }
 
 ofxAnimatable::~ofxAnimatable(){
@@ -565,6 +632,7 @@ void ofxAnimatable::setCustomBounceParams(int bounceNum, float bounceElast_){
 void ofxAnimatable::copyMemberVars(const ofxAnimatable& o){
 	doubleExpSigmoidParam = o.doubleExpSigmoidParam;
 	quadraticBezierParamAx = o.quadraticBezierParamAx;
+	quadraticBezierParamAy = o.quadraticBezierParamAy;
 	bounceAmp = o.bounceAmp;
 	cubicBezierParamAx = o.cubicBezierParamAx;
 	cubicBezierParamAy = o.cubicBezierParamAy;
@@ -572,7 +640,7 @@ void ofxAnimatable::copyMemberVars(const ofxAnimatable& o){
 	cubicBezierParamBy = o.cubicBezierParamBy;
 	elasticGain = o.elasticGain;
 	elasticFreq = o.elasticFreq;
-	elasticDecay = o.elasticFreq;
+	elasticDecay = o.elasticDecay;
 	easeBackOffset = o.easeBackOffset;
 
 	bounceNumB = o.bounceNumB;
@@ -587,29 +655,29 @@ void ofxAnimatable::copyMemberVars(const ofxAnimatable& o){
 	animating_ = o.animating_;
 	paused_ = o.paused_;
 	playcount_ = o.playcount_;
+	desiredPlayCount = o.desiredPlayCount;
 	transitionSpeed_ = o.transitionSpeed_;
 	percentDone_ = o.percentDone_;
 	delay_ = o.delay_;
 	waitTime_ = o.waitTime_;
 	repeat_ = o.repeat_;
-	curveStyle_ = o.curveStyle_;
-
-	if(!warnedAboutCopy){
-		ofLogWarning("ofxAnimatable") << "Copying an ofxAnimatable object, this might not behave as expected if you used setCurve(AnimCurve*) - you might need to call it again.";
-		warnedAboutCopy = true;
-	}
+	autoFlipCurve = o.autoFlipCurve;
+	curveStyle_ = *o.curveStylePtr_;
 	curveStylePtr_ = &curveStyle_;
 	direction_ = o.direction_;
+	currentSpeed_ = o.currentSpeed_;
+	prevSpeed_ = o.prevSpeed_;
+	lastDT_ = o.lastDT_;
 }
 
 
-ofxAnimatable::ofxAnimatable(const ofxAnimatable& o){
+ofxAnimatable::ofxAnimatable(const ofxAnimatable& o) : ofxAnimatable(){
 	copyMemberVars(o);
 }
 
 
 ofxAnimatable& ofxAnimatable::operator=(const ofxAnimatable& o) {
-	copyMemberVars(o);
+	if(this != &o) copyMemberVars(o);
 	return *this;
 }
 
@@ -646,6 +714,7 @@ void ofxAnimatable::setup(){
 	curveStyle_ = EASE_IN_EASE_OUT;
 	curveStylePtr_ = &curveStyle_;
 	currentSpeed_ = 0.0f;
+	prevSpeed_ = 0.0f;
 	lastDT_ = 1;
 	waitTime_ = 0.0f;
 	delay_ = 0.0f;
@@ -834,15 +903,25 @@ float ofxAnimatable::calcCurveAt(float percent, AnimCurve type, float p1, float 
 	float r = percent;
 	switch ( type ) {
 
-		case EASE_IN_EASE_OUT: r = 0.5f - 0.5f * cosf( M_PI * percent ); break;
-		case EASE_IN: r = 1.0f + sinf( M_PI_2 * percent - M_PI_2); break;
-		case EASE_OUT: r = sinf( M_PI_2 * percent ); break;
+		case EASE_IN_EASE_OUT: return sampleCurve<EASE_IN_EASE_OUT>(percent, [](float t){
+			return 0.5f - 0.5f * cosf(M_PI * t);
+		});
+		case EASE_IN: return sampleCurve<EASE_IN>(percent, [](float t){
+			return 1.0f + sinf(M_PI_2 * t - M_PI_2);
+		});
+		case EASE_OUT: return sampleCurve<EASE_OUT>(percent, [](float t){
+			return sinf(M_PI_2 * t);
+		});
 		case LINEAR: break;
 		case EARLY_LINEAR: r = ( percent < 0.25f ) ? 0.0f : 1.33333333f * (percent - 0.25f); break;
 		case LATE_LINEAR: r = ( percent < 0.5f ) ? 0.0f : 2.0f * percent - 1.0f; break;
 		case VERY_LATE_LINEAR: r = ( percent < 0.75f ) ? 0.0f : 4.0f * percent - 3.0f; break;
-		case TANH: r = 0.5f + 0.5f * tanh( 2.0f * M_PI * percent - M_PI ) * 1.00374187319732; break;
-		case SINH: r = 0.5f + 0.23482f * sinh( 3.0f * percent - 1.5f ); break;
+		case TANH: return sampleCurve<TANH>(percent, [](float t) -> float {
+			return 0.5f + 0.5f * tanh(2.0f * M_PI * t - M_PI) * 1.00374187319732;
+		});
+		case SINH: return sampleCurve<SINH>(percent, [](float t) -> float {
+			return 0.5f + 0.23482f * sinh(3.0f * t - 1.5f);
+		});
 		case SQUARE: r = (percent < 0.5f) ? 0.0f : 1.0f; break;
 
 		case BLINK_5:{
@@ -881,11 +960,13 @@ float ofxAnimatable::calcCurveAt(float percent, AnimCurve type, float p1, float 
 		case LATE_SQUARE: r = (percent < 0.75f) ? 0.0f : 1.0f; break;
 		case EARLY_SQUARE: r = (percent < 0.25f) ? 0.0f : 1.0f; break;
 
-		case LATE_EASE_IN_EASE_OUT:
-			r = (percent < 0.5f) ? 0.0f : 0.5f + 0.5f * cosf( 2.0f * M_PI * percent); break;
+		case LATE_EASE_IN_EASE_OUT: return sampleCurve<LATE_EASE_IN_EASE_OUT>(percent, [](float t){
+			return t < curveTableStart(LATE_EASE_IN_EASE_OUT) ? 0.0f : 0.5f + 0.5f * cosf(2.0f * M_PI * t);
+		});
 
-		case VERY_LATE_EASE_IN_EASE_OUT:
-			r = (percent < 0.75f) ? 0.0f : 0.5f + 0.5f * cosf( 4.0f * M_PI * percent); break;
+		case VERY_LATE_EASE_IN_EASE_OUT: return sampleCurve<VERY_LATE_EASE_IN_EASE_OUT>(percent, [](float t){
+			return t < curveTableStart(VERY_LATE_EASE_IN_EASE_OUT) ? 0.0f : 0.5f + 0.5f * cosf(4.0f * M_PI * t);
+		});
 
 		case QUADRATIC_EASE_IN: r = percent * percent; break;
 
@@ -919,10 +1000,10 @@ float ofxAnimatable::calcCurveAt(float percent, AnimCurve type, float p1, float 
             r = 1.0f - (iPct * iPct * iPct * iPct * iPct);
 		}break;
 
-		case BOUNCY:{
+		case BOUNCY: return sampleCurve<BOUNCY>(percent, [](float t){
 			const float k = 0.5f;
-			r = 0.5f - 0.51f * cosf( M_PI * percent + k * percent - k * 0.5f );
-		}break;
+			return 0.5f - 0.51f * cosf(M_PI * t + k * t - k * 0.5f);
+		});
 
 		case QUADRATIC_BEZIER_PARAM: r = quadraticBezier(percent, p1, p2); break;
 		case EXPONENTIAL_SIGMOID_PARAM: r = doubleExponentialSigmoid(percent, p1); break;
@@ -930,9 +1011,9 @@ float ofxAnimatable::calcCurveAt(float percent, AnimCurve type, float p1, float 
 		case CUBIC_BEZIER2_PARAM: r = cubicBezierNearlyThroughTwoPoints(percent, p1, p2, p3, p4); break;
 		case CUBIC_BEZIER_CAMEL_LIKE: r = cubicBezierNearlyThroughTwoPoints(percent, p1, p2, p3, p4, 1.0f, 0.0f); break; //target point is [1,0] instead of the classic [1,1]
 
-		case SWIFT_GOOGLE:{
-			r = cubicBezier(percent, 0.444f, 0.013f, 0.188f, 0.956f); break;
-		}
+		case SWIFT_GOOGLE: return sampleCurve<SWIFT_GOOGLE>(percent, [](float t){
+			return cubicBezier(t, 0.444f, 0.013f, 0.188f, 0.956f);
+		});
 
 		case OBJECT_DROP:{
 			if ( percent < 0.75f ){
@@ -1253,7 +1334,7 @@ void ofxAnimatable::setCurve( AnimCurve curveStyle){
 }
 
 void ofxAnimatable::setCurve( AnimCurve *newCurveStylePtr){
-	curveStylePtr_ = newCurveStylePtr; //replacing the pointer, careful!
+	curveStylePtr_ = newCurveStylePtr ? newCurveStylePtr : &curveStyle_;
 }
 
 void ofxAnimatable::setAutoFlipCurve(bool autoF){

@@ -131,10 +131,9 @@ class ofxAnimatable{
 		void pause();					//really needed?
 		void resume();					//
 
-		void setCurve( AnimCurve curveStyle_ );
-		void setCurve( AnimCurve* curveStyle_ );	//use this if you want to change
-													//anim curve styles on the fly.
-													//just make sure the pointer remains valid!
+		void setCurve( AnimCurve curveStyle_ ); //sets the stored curve
+		// Bind a live curve that must outlive the binding. Pass nullptr to use the stored curve.
+		void setCurve( AnimCurve* curveStyle_ );
 	
 		void setRepeatType( AnimRepeat repeat );
 		void setRepeatTimes(int times); //you must set setRepeatType to PLAY_N_TIMES or LOOP_BACK_AND_FORTH_N_TIMES
@@ -186,8 +185,8 @@ class ofxAnimatable{
 								 float param3 = 0.5, float param4 = 0.5,
 								 float *pa1 = NULL, float *pa2 = NULL);
 
-		//we need a custom step when assigning ofxAnimatable objs
-		//otherwise the curve* of the 2nd will point to the curve of the 1st
+		// Copies store the source's active curve by value. Listeners, callbacks and
+		// auto-update registration belong to each instance.
 		ofxAnimatable& operator=(const ofxAnimatable& other);
 		ofxAnimatable(const ofxAnimatable& other);
 
@@ -261,10 +260,8 @@ class ofxAnimatable{
 
 		//storing intermediate states for bounce
 		float bounceAcc;
-		float bounceDuration[BOUNCES_MAX];
-		float bounceVelocity[BOUNCES_MAX];
-
-		static bool warnedAboutCopy;
+		float bounceDuration[BOUNCES_MAX] = {};
+		float bounceVelocity[BOUNCES_MAX] = {};
 };
 
 	

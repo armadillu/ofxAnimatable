@@ -12,6 +12,7 @@ ofxAnimatableFloat::ofxAnimatableFloat(){
 
 	ofxAnimatable::setup();
 	originalVal_ = targetVal_= 0.0f;
+	targetTempVal_ = 0.0f;
 }
 
 
